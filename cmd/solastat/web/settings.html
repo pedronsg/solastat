@@ -337,6 +337,11 @@
     .modal-body ul { margin: 0.35rem 0 0.7rem 1.1rem; padding: 0; color: var(--text); }
     .modal-body p { margin: 0 0 0.6rem; }
     .modal-body .warn { color: var(--danger); font-weight: 600; }
+    .modal-body .reset-keep {
+      display: flex; align-items: center; gap: 0.5rem; margin: 0 0 0.8rem;
+      color: var(--text); font-weight: 600; cursor: pointer;
+    }
+    .modal-body .reset-keep input { width: 18px; height: 18px; accent-color: var(--accent); flex-shrink: 0; }
     .modal-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1rem; }
     .save-msg.ok::before  { content: "✓"; }
     .save-msg.err::before { content: "✕"; }
@@ -450,6 +455,22 @@
 <div class="card">
   <div class="card-title"><span data-i18n="card_inverter">Inverter</span><span id="inverter-profile-name" class="card-title-detail"></span></div>
   <div class="form-grid">
+    <!-- The network connection's address, for the active profile that has
+         one (shown by initProfiles): a datalogger with a new IP needs no
+         reset. They come first, and the UART port is hidden then
+         (updatePortRow). -->
+    <div class="form-group" id="conn-host-row" style="display:none">
+      <label for="conn-host" id="conn-host-label" data-i18n="step2_tcp_host_label">Datalogger IP / Host</label>
+      <input type="text" id="conn-host" placeholder="192.168.1.50" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="form-group" id="conn-port-row" style="display:none">
+      <label for="conn-port" data-i18n="step2_tcp_port_label">Port</label>
+      <input type="number" id="conn-port" min="1" max="65535">
+    </div>
+    <div class="form-group" id="conn-serial-row" style="display:none">
+      <label for="conn-serial" data-i18n="step2_tcp_serial_label">Datalogger Serial Number (optional)</label>
+      <input type="text" id="conn-serial" inputmode="numeric" autocomplete="off">
+    </div>
     <div class="form-group" id="port-select-row">
       <label for="port-select" data-i18n="lbl_uart_port">UART port</label>
       <select id="port-select">
@@ -922,14 +943,19 @@
       });
   });
 
+  // The UART port is shown only where it can be picked and is used: not on
+  // a certified SolaStat board (fixed port, decided by the backend), nor
+  // when the active profile connects over the network.
+  const portRow = { fixed: false, network: false };
+  function updatePortRow() {
+    $('port-select-row').style.display = portRow.fixed || portRow.network ? 'none' : '';
+  }
   fetch(API.config)
     .then(r => r.json())
     .then(cfg => {
-      if (cfg.fixedUARTPort) { // certified SolaStat board: fixed UART port (decided by the backend)
-        $('port-select-row').style.display = 'none';
-      } else {
-        loadPorts();
-      }
+      portRow.fixed = !!cfg.fixedUARTPort;
+      updatePortRow();
+      if (!portRow.fixed) loadPorts();
     })
     .catch(() => { loadPorts(); });
 
@@ -1261,17 +1287,15 @@
         activeProfile = d;
         $('inverter-profile-name').textContent = d.profile?.name || d.id || '';
         $('poll-interval').value = d.profile?.modbus?.poll_interval_ms ?? 5000;
+        showConnection(d.profile?.modbus || {});
       })
       .catch((e) => showErr(e.message));
   }
-  $('poll-interval').addEventListener('change', (e) => {
-    const ms = Math.round(Number(e.target.value));
-    if (!activeProfile || !(ms >= 1000)) {
-      e.target.value = activeProfile?.profile?.modbus?.poll_interval_ms ?? 5000;
-      return;
-    }
-    const profile = { ...activeProfile.profile, modbus: { ...activeProfile.profile.modbus, poll_interval_ms: ms } };
-    fetch(API.profiles, {
+  // saveActiveModbus saves the active profile with these Modbus fields
+  // changed; the server then reconnects with them.
+  function saveActiveModbus(changes) {
+    const profile = { ...activeProfile.profile, modbus: { ...activeProfile.profile.modbus, ...changes } };
+    return fetch(API.profiles, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: activeProfile.id, profile }),
@@ -1280,6 +1304,64 @@
       .then((d) => { if (d.error) throw new Error(d.error); })
       .catch((err) => showErr(err.message))
       .finally(initProfiles);
+  }
+
+  // ── Network connection: address, port, Solarman serial ──
+  const defaultConnPorts = { modbus_tcp: 502, rtu_tcp: 8899 };
+  function showConnection(m) {
+    const conn = m.connection || '';
+    const network = conn === 'tcp' || conn === 'modbus_tcp' || conn === 'rtu_tcp';
+    // style.display, not hidden: .form-group's display would override it.
+    const show = (id, on) => { $(id).style.display = on ? '' : 'none'; };
+    show('conn-host-row', network);
+    show('conn-port-row', conn in defaultConnPorts);
+    show('conn-serial-row', conn === 'tcp');
+    portRow.network = network;
+    updatePortRow();
+    if (!network) return;
+    const label = $('conn-host-label');
+    label.dataset.i18n = conn === 'modbus_tcp' ? 'step2_mbtcp_host_label'
+      : conn === 'rtu_tcp' ? 'step2_gw_host_label' : 'step2_tcp_host_label';
+    label.textContent = t(label.dataset.i18n);
+    $('conn-host').value = m.tcp_host || '';
+    $('conn-port').placeholder = defaultConnPorts[conn] || '';
+    $('conn-port').value = m.tcp_port || '';
+    $('conn-serial').value = m.tcp_serial || '';
+  }
+  const currentModbus = () => activeProfile?.profile?.modbus || {};
+  $('conn-host').addEventListener('change', (e) => {
+    const host = e.target.value.trim();
+    if (!activeProfile || !host || /\s/.test(host)) {
+      e.target.value = currentModbus().tcp_host || '';
+      return;
+    }
+    if (host !== currentModbus().tcp_host) saveActiveModbus({ tcp_host: host });
+  });
+  $('conn-port').addEventListener('change', (e) => {
+    const v = e.target.value.trim();
+    const port = v === '' ? 0 : Number(v);
+    if (!activeProfile || !Number.isInteger(port) || port < 0 || port > 65535) {
+      e.target.value = currentModbus().tcp_port || '';
+      return;
+    }
+    if (port !== (currentModbus().tcp_port || 0)) saveActiveModbus({ tcp_port: port });
+  });
+  $('conn-serial').addEventListener('change', (e) => {
+    const v = e.target.value.trim();
+    const serial = v === '' ? 0 : Number(v);
+    if (!activeProfile || !/^\d*$/.test(v) || serial > 4294967295) {
+      e.target.value = currentModbus().tcp_serial || '';
+      return;
+    }
+    if (serial !== (currentModbus().tcp_serial || 0)) saveActiveModbus({ tcp_serial: serial });
+  });
+  $('poll-interval').addEventListener('change', (e) => {
+    const ms = Math.round(Number(e.target.value));
+    if (!activeProfile || !(ms >= 1000)) {
+      e.target.value = activeProfile?.profile?.modbus?.poll_interval_ms ?? 5000;
+      return;
+    }
+    saveActiveModbus({ poll_interval_ms: ms });
   });
 </script>
 
@@ -1485,10 +1567,11 @@
   // confirmDialog shows the page's own confirmation dialog and resolves to
   // true when confirmed. body is built from trusted markup (translations);
   // Esc, a click outside or Cancel resolve to false.
-  function confirmDialog({ title, body, okLabel }) {
+  function confirmDialog({ title, body, okLabel, onOpen }) {
     const dlg = $('confirm-dialog');
     $('confirm-title').textContent = title;
     $('confirm-body').innerHTML = body;
+    if (onOpen) onOpen();
     $('confirm-ok').textContent = okLabel;
     dlg.hidden = false;
     $('confirm-cancel').focus();
@@ -1507,22 +1590,39 @@
     });
   }
 
-  // Reset to a fresh install: the server deletes the history and every
-  // setting (keeping licenses and Wi-Fi), then the wizard starts over.
+  // Reset to a fresh install: the server deletes every setting (keeping
+  // licenses and Wi-Fi) and, unless kept (the default), the history and
+  // the activity list, then the wizard starts over.
   $('setup-reset-btn').addEventListener('click', async () => {
-    const items = ['reset_item_history', 'reset_item_settings', 'reset_item_log']
-      .map((k) => '<li>' + t(k) + '</li>').join('');
+    const item = (k, cls) => '<li' + (cls ? ' class="' + cls + '"' : '') + '>' + t(k) + '</li>';
     const ok = await confirmDialog({
       title: t('reset_title'),
-      body: '<p>' + t('reset_deletes') + '</p><ul>' + items + '</ul>' +
+      body: '<label class="reset-keep"><input type="checkbox" id="reset-keep-history" checked> ' +
+              t('reset_keep_history') + '</label>' +
+            '<p>' + t('reset_deletes') + '</p><ul>' +
+              item('reset_item_settings') +
+              item('reset_item_history', 'reset-history-item') +
+              item('reset_item_log', 'reset-history-item') + '</ul>' +
             '<p>' + t('reset_kept') + '</p><p class="warn">' + t('reset_undo_warning') + '</p>',
       okLabel: t('btn_reset_confirm'),
+      onOpen: () => {
+        const keep = $('reset-keep-history');
+        const sync = () => document.querySelectorAll('.reset-history-item')
+          .forEach((li) => { li.hidden = keep.checked; });
+        keep.onchange = sync;
+        sync();
+      },
     });
     if (!ok) return;
+    const keepHistory = $('reset-keep-history').checked;
     const btn = $('setup-reset-btn');
     btn.disabled = true;
     try {
-      const r = await fetch(apiBase + '/api/setup/reset', { method: 'POST' });
+      const r = await fetch(apiBase + '/api/setup/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep_history: keepHistory }),
+      });
       if (!r.ok) throw new Error('HTTP ' + r.status);
     } catch (e) {
       btn.disabled = false;

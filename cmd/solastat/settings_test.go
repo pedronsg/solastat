@@ -124,7 +124,7 @@ func TestDeleteForResetKeepsLicensesAndWiFi(t *testing.T) {
 		writeFile(t, dataDir, name, "x")
 	}
 
-	if w := deleteForReset(dataDir, inverterDir, history); len(w) != 0 {
+	if w := deleteForReset(dataDir, inverterDir, history, false); len(w) != 0 {
 		t.Fatalf("warnings: %v", w)
 	}
 	for _, gone := range []string{"history.db", "history.db-wal", "history.db-shm", configPreRestoreFile} {
@@ -269,5 +269,28 @@ func TestBuiltinProfilesVoltageAndCurrentReadings(t *testing.T) {
 		if !seen["grid_frequency"] {
 			t.Errorf("%s: no grid_frequency", b.id)
 		}
+	}
+}
+
+func TestDeleteForResetKeepHistory(t *testing.T) {
+	dataDir, inverterDir := hubDirs(t)
+	if err := ensureDefaultProfiles(inverterDir); err != nil {
+		t.Fatal(err)
+	}
+	writeTestProfile(t, inverterDir, "my_deye", "My Deye")
+	history := filepath.Join(dataDir, "history.db")
+	for _, name := range []string{"history.db", "history.db-wal", "history.db-shm"} {
+		writeFile(t, dataDir, name, "x")
+	}
+	if w := deleteForReset(dataDir, inverterDir, history, true); len(w) != 0 {
+		t.Fatalf("warnings: %v", w)
+	}
+	for _, kept := range []string{"history.db", "history.db-wal", "history.db-shm"} {
+		if !exists(dataDir, kept) {
+			t.Errorf("%s should be kept", kept)
+		}
+	}
+	if exists(inverterDir, "my_deye.json") {
+		t.Error("custom profiles should still be deleted")
 	}
 }

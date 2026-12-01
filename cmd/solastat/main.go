@@ -1959,11 +1959,23 @@ func main() {
 	// to the wizard: it deletes the history and every configuration (app
 	// settings, inverter profiles back to the built-in ones, plugin
 	// settings via their Reset, the activity log), keeping only the license
-	// keys and the Wi-Fi. Settings asks for confirmation first.
+	// keys and the Wi-Fi. With {"keep_history": true} the history and the
+	// activity log stay (setting the connection up again, e.g. after the
+	// datalogger got a new IP, shouldn't cost the data). Settings asks for
+	// confirmation first.
 	mux.HandleFunc("/api/setup/reset", logHandler("api/setup/reset", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
+		}
+		var req struct {
+			KeepHistory bool `json:"keep_history"`
+		}
+		if r.ContentLength != 0 {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil {
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
+				return
+			}
 		}
 		restoreMu.Lock()
 		defer restoreMu.Unlock()
@@ -1976,7 +1988,7 @@ func main() {
 		// Nothing may keep writing while things are deleted.
 		stopConnection()
 		setHistoryStore(nil)
-		warnings = append(warnings, deleteForReset(dataDir, inverterDir, historyDBPath)...)
+		warnings = append(warnings, deleteForReset(dataDir, inverterDir, historyDBPath, req.KeepHistory)...)
 
 		if err := settings.Update(func(s *appSettings) { *s = defaultSettings() }); err != nil {
 			warn("reset settings", err)
@@ -1991,7 +2003,9 @@ func main() {
 			}
 		}
 
-		eventLog.Clear()
+		if !req.KeepHistory {
+			eventLog.Clear()
+		}
 		latestMu.Lock()
 		latest = solar.Data{Readings: map[string]solar.Reading{}}
 		comm = commHealth{}
@@ -2001,7 +2015,7 @@ func main() {
 		if err := applyProfile(builtinDefaultProfile); err != nil {
 			warn("select the default profile", err)
 		}
-		logger.Infof(logTag, "reset to a fresh install (%d warnings)", len(warnings))
+		logger.Infof(logTag, "reset to a fresh install, history kept: %v (%d warnings)", req.KeepHistory, len(warnings))
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "warnings": warnings})
 	}))

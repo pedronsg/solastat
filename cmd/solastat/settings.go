@@ -163,19 +163,22 @@ func (st *settingsStore) save(s appSettings) error {
 }
 
 // deleteForReset removes from disk what a reset to a fresh install
-// deletes: the history database and its WAL files, every inverter profile
+// deletes: the history database and its WAL files (unless keepHistory),
+// every inverter profile
 // (the built-in ones are then seeded again) and the configuration saved
 // before a restore. settings.json is reset by the caller, through the
 // store; license keys, the Wi-Fi marker and plugin files are left alone
 // (plugins reset their own). Returns what it couldn't do.
-func deleteForReset(dataDir, inverterDir, historyPath string) (warnings []string) {
+func deleteForReset(dataDir, inverterDir, historyPath string, keepHistory bool) (warnings []string) {
 	remove := func(path string) {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			warnings = append(warnings, fmt.Sprintf("delete %s: %v", filepath.Base(path), err))
 		}
 	}
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		remove(historyPath + suffix)
+	if !keepHistory {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			remove(historyPath + suffix)
+		}
 	}
 	if entries, err := os.ReadDir(inverterDir); err == nil {
 		for _, e := range entries {
