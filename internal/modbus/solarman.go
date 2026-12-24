@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -21,7 +22,8 @@ import (
 //	[0]      0xA5
 //	[1:3)    payload length, little-endian
 //	[3:5)    control code 0x4510, little-endian
-//	[5:7)    sequence number, little-endian
+//	[5:7)    sequence number, little-endian; a response repeats the
+//	         request's low byte at [5] ([6] is the logger's own counter)
 //	[7:11)   datalogger serial number, little-endian
 //	[11]     frame type = 0x02 (request) — the response repeats this
 //	[12]     status (response only)
@@ -31,6 +33,12 @@ import (
 //	[-2]     checksum: sum of every byte from offset 1 up to (not including)
 //	         the checksum itself, mod 256
 //	[-1]     0x15
+//
+// A logger sends every response to every client connected to it, so with
+// another client on the same logger (a second app, a home automation
+// integration) the frames of its requests come in on this connection too.
+// A response is taken only when it repeats this request's sequence byte and
+// its Modbus frame answers this request; anything else is skipped.
 //
 // Ported from swattenErrorFix's solarman.cpp (ESP8266 firmware, tested
 // against real Swatten/Solarman hardware) — same frame layout, same
@@ -206,13 +214,53 @@ func (c *SolarmanClient) transactOnce(mbReq []byte) (mb []byte, err error) {
 		return nil, fmt.Errorf("write solarman frame: %w", err)
 	}
 
-	resp, err := solarmanReadFrame(c.conn)
-	if err != nil {
-		return nil, fmt.Errorf("read solarman frame: %w", err)
+	// Until this request's response, or the deadline: the logger also
+	// hands this connection the responses to its other clients' requests.
+	for {
+		resp, err := solarmanReadFrame(c.conn)
+		if err != nil {
+			return nil, fmt.Errorf("read solarman frame: %w", err)
+		}
+		logger.Debugf(logTag, "solarman %s: got frame: %s", c.host, toHex(resp))
+		if resp[5] != byte(c.seq) {
+			logger.Debugf(logTag, "solarman %s: skipping a response to sequence 0x%02x, not this request's 0x%02x (another client's)", c.host, resp[5], byte(c.seq))
+			continue
+		}
+		mb, err := solarmanDecode(resp, c.serial)
+		if err != nil {
+			return nil, err
+		}
+		if !modbusAnswers(mbReq, mb) {
+			logger.Debugf(logTag, "solarman %s: skipping a response that answers another request: %s", c.host, toHex(mb))
+			continue
+		}
+		return mb, nil
 	}
-	logger.Debugf(logTag, "solarman %s: got frame: %s", c.host, toHex(resp))
+}
 
-	return solarmanDecode(resp, c.serial)
+// modbusAnswers reports whether mb, a CRC-checked Modbus RTU response,
+// can be the answer to req: the same slave and function (or its
+// exception), and for a register read the byte count its register count
+// takes, for a write the same address. What else it says is for the
+// parser to check.
+func modbusAnswers(req, mb []byte) bool {
+	if len(req) < 6 || len(mb) < 5 || mb[0] != req[0] {
+		return false
+	}
+	if mb[1] == req[1]|0x80 {
+		return true // an exception to this function
+	}
+	if mb[1] != req[1] {
+		return false
+	}
+	switch req[1] {
+	case 3, 4:
+		count := int(req[4])<<8 | int(req[5])
+		return int(mb[2]) == 2*count
+	case 6, 16:
+		return len(mb) >= 6 && mb[2] == req[2] && mb[3] == req[3]
+	}
+	return true
 }
 
 // learnSerialLocked asks the logger for its serial, at most once every
@@ -380,26 +428,24 @@ func solarmanDecode(resp []byte, wantSerial uint32) ([]byte, error) {
 	return mb, nil
 }
 
-// solarmanReadFrame reads one Solarman V5 frame from conn: the first 3
-// bytes give the declared payload length, which fixes the total frame
-// size (11 header + payload + 2 trailer).
-func solarmanReadFrame(conn net.Conn) ([]byte, error) {
-	buf := make([]byte, 0, 256)
-	chunk := make([]byte, 256)
-	for {
-		n, err := conn.Read(chunk)
-		if n > 0 {
-			buf = append(buf, chunk[:n]...)
-		}
-		if len(buf) >= 3 {
-			payloadLen := int(buf[1]) | int(buf[2])<<8
-			want := 11 + payloadLen + 2
-			if len(buf) >= want {
-				return buf[:want], nil
-			}
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w (got %d bytes)", err, len(buf))
-		}
+// solarmanReadFrame reads one Solarman V5 frame from r: the first 3 bytes
+// give the declared payload length, which fixes the total frame size (11
+// header + payload + 2 trailer). It reads no byte past the frame, so the
+// next frame, often in the same TCP segment, is still there to read.
+func solarmanReadFrame(r io.Reader) ([]byte, error) {
+	head := make([]byte, 3)
+	if n, err := io.ReadFull(r, head); err != nil {
+		return nil, fmt.Errorf("%w (got %d bytes)", err, n)
 	}
+	if head[0] != solarmanStart {
+		// Out of step with the frames: the caller closes the connection.
+		return nil, fmt.Errorf("bad start byte 0x%02x", head[0])
+	}
+	payloadLen := int(head[1]) | int(head[2])<<8
+	frame := make([]byte, 11+payloadLen+2)
+	copy(frame, head)
+	if n, err := io.ReadFull(r, frame[3:]); err != nil {
+		return nil, fmt.Errorf("%w (got %d bytes)", err, 3+n)
+	}
+	return frame, nil
 }

@@ -14,6 +14,12 @@ import (
 // mirror image of solarmanEncode, used here only to test solarmanDecode
 // against something built independently of it.
 func buildSolarmanResponse(serial uint32, mbResp []byte) []byte {
+	return buildSolarmanResponseSeq(0x01, serial, mbResp)
+}
+
+// buildSolarmanResponseSeq is buildSolarmanResponse answering the request
+// with sequence byte seq.
+func buildSolarmanResponseSeq(seq byte, serial uint32, mbResp []byte) []byte {
 	// 14-byte preamble: frame type + status (1 byte each, not a separate
 	// 2-byte sensor type like the request side) + 12 zero bytes — matching
 	// solarmanDecode's mbOffset=25 (11-byte header + 14).
@@ -26,7 +32,7 @@ func buildSolarmanResponse(serial uint32, mbResp []byte) []byte {
 	frame = append(frame, solarmanStart)
 	frame = append(frame, byte(len(payload)), byte(len(payload)>>8))
 	frame = append(frame, solarmanControlCodeLo, solarmanControlCodeHi)
-	frame = append(frame, 0x01, 0x00) // sequence
+	frame = append(frame, seq, 0x37) // the request's sequence byte, the logger's own counter
 	frame = append(frame, byte(serial), byte(serial>>8), byte(serial>>16), byte(serial>>24))
 	frame = append(frame, payload...)
 
@@ -90,6 +96,10 @@ type fakeDatalogger struct {
 	serial     uint32
 	closeAfter int
 	accepted   atomic.Int32
+	// foreign, if set, gives the frames written before each answer: the
+	// responses to another client's requests, which a logger hands every
+	// client (reqSeq: the request's sequence byte).
+	foreign func(reqSeq byte) [][]byte
 }
 
 func newFakeDatalogger(t *testing.T, serial uint32, closeAfter int) *fakeDatalogger {
@@ -131,7 +141,14 @@ func (d *fakeDatalogger) serve(conn net.Conn) {
 		}
 		crc := crc16(mbResp)
 		mbResp = append(mbResp, byte(crc), byte(crc>>8))
-		if _, err := conn.Write(buildSolarmanResponse(d.serial, mbResp)); err != nil {
+		if d.foreign != nil {
+			for _, f := range d.foreign(req[5]) {
+				if _, err := conn.Write(f); err != nil {
+					return
+				}
+			}
+		}
+		if _, err := conn.Write(buildSolarmanResponseSeq(req[5], d.serial, mbResp)); err != nil {
 			return
 		}
 	}
@@ -154,6 +171,65 @@ func TestSolarmanClientReusesOneConnection(t *testing.T) {
 	}
 	if n := d.accepted.Load(); n != 1 {
 		t.Fatalf("datalogger accepted %d connections, want 1", n)
+	}
+}
+
+// withCRC is mb with its Modbus CRC16 appended.
+func withCRC(mb ...byte) []byte {
+	crc := crc16(mb)
+	return append(mb, byte(crc), byte(crc>>8))
+}
+
+// Another client on the same logger: its responses come in on this
+// connection before this request's, with another sequence byte, or (by
+// chance) with this one but answering another request. Neither is taken
+// for this request's answer, and the connection stays open.
+func TestSolarmanClientSkipsOtherClientsResponses(t *testing.T) {
+	d := newFakeDatalogger(t, 42, 0)
+	d.foreign = func(reqSeq byte) [][]byte {
+		return [][]byte{
+			// another client's FC03 read of one register, its own sequence
+			buildSolarmanResponseSeq(reqSeq+0x40, 42, withCRC(1, 3, 2, 0x00, 0x55)),
+			// this sequence by chance, but another client's FC04 read of one register
+			buildSolarmanResponseSeq(reqSeq, 42, withCRC(1, 4, 2, 0x00, 0x00)),
+		}
+	}
+	c := d.client()
+	defer c.Stop()
+	for i := 0; i < 5; i++ {
+		v, err := c.ReadRegisters(1, 4, 100, 2)
+		if err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		if len(v) != 2 || v[0] != 0 || v[1] != 0 {
+			t.Fatalf("read %d = %v, want this request's [0 0]", i, v)
+		}
+	}
+	if n := d.accepted.Load(); n != 1 {
+		t.Fatalf("datalogger accepted %d connections, want 1", n)
+	}
+}
+
+func TestModbusAnswers(t *testing.T) {
+	read := buildRequest(1, 4, 100, 2)
+	write := buildRequest(1, 6, 200, 7)
+	for _, c := range []struct {
+		name string
+		req  []byte
+		mb   []byte
+		want bool
+	}{
+		{"read answered", read, withCRC(1, 4, 4, 0, 1, 0, 2), true},
+		{"read's exception", read, withCRC(1, 0x84, 2), true},
+		{"another slave", read, withCRC(2, 4, 4, 0, 1, 0, 2), false},
+		{"another function", read, withCRC(1, 3, 4, 0, 1, 0, 2), false},
+		{"another count", read, withCRC(1, 4, 2, 0, 1), false},
+		{"write answered", write, withCRC(1, 6, 0, 200, 0, 7), true},
+		{"another address", write, withCRC(1, 6, 0, 201, 0, 7), false},
+	} {
+		if got := modbusAnswers(c.req, c.mb); got != c.want {
+			t.Errorf("%s: modbusAnswers = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
