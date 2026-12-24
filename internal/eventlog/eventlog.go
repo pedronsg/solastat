@@ -18,7 +18,7 @@ import (
 // Source "core" is the small, fixed set of events the core itself detects
 // (battery, comms, inverter fault) — the dashboard knows how to translate
 // those by Kind. Any other Source is an opaque plugin ID: the dashboard
-// never special-cases a specific plugin, it just displays Text verbatim
+// never special-cases a specific plugin, it just displays Text (or Texts)
 // and colors the status dot from OK (true green, false amber) — Text and
 // OK are therefore required from every plugin-sourced LogEvent, not
 // optional metadata. Kind/On/Code are for the core's own use (or a
@@ -31,6 +31,8 @@ type Entry struct {
 	On     bool      `json:"on,omitempty"`
 	Code   int       `json:"code,omitempty"`
 	Text   string    `json:"text,omitempty"`
+	// Texts is Text translated by language code, from a plugin that has it.
+	Texts map[string]string `json:"texts,omitempty"`
 	// Args are named values a page can put into its own translation of
 	// Kind (Text being the English fallback), e.g. {"from", "to"}.
 	Args map[string]string `json:"args,omitempty"`

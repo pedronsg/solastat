@@ -503,7 +503,7 @@ func main() {
 
 	pluginLogger := func(source string) func(pluginapi.LogEvent) {
 		return func(e pluginapi.LogEvent) {
-			eventLog.Add(eventlog.Entry{Ts: time.Now(), Source: source, Kind: e.Kind, On: e.On, Code: e.Code, Text: e.Text, OK: e.OK})
+			eventLog.Add(eventlog.Entry{Ts: time.Now(), Source: source, Kind: e.Kind, On: e.On, Code: e.Code, Text: e.Text, Texts: e.Texts, OK: e.OK})
 
 			if e.NotifyType == "" || e.Text == "" {
 				return
@@ -520,7 +520,11 @@ func main() {
 			if v, ok := cfg.PluginTypes[key]; ok {
 				enabled = v
 			}
-			sendNotification(enabled, e.Text)
+			body := e.Text
+			if s := e.Texts[settings.Get().Language]; s != "" {
+				body = s // the language last picked in the pages
+			}
+			sendNotification(enabled, body)
 		}
 	}
 
